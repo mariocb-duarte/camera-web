@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Cordas no Ar</title>
+<style>
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:#0b0b0e;color:#eee;overflow:hidden;user-select:none;-webkit-user-select:none;
+    font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;touch-action:none}
+  #cv{position:fixed;inset:0;width:100%;height:100%;display:block}
+  #video{position:fixed;width:1px;height:1px;opacity:0;pointer-events:none}
+
+  /* painel "live tracking" */
+  #hud{--w:clamp(272px,31.4vw,480px);position:fixed;right:0;bottom:0;width:var(--w);font:calc(var(--w)*.0305)/1.45 ui-monospace,Menlo,Consolas,"DejaVu Sans Mono",monospace;
+    background:#050507e0;border:1px solid #c9c9cf;color:#fff;pointer-events:none;display:none}
+  #hud .top{display:flex;justify-content:space-between;padding:.35em .75em;border-bottom:1px solid #c9c9cf}
+  #fps{color:#8fe39a}
+  #cnt{color:#ecd98a;padding:.55em .75em .3em}
+  #log{padding:0 .75em .7em;height:15.2em;overflow:hidden}
+  #log div{display:flex}
+  #hud span,#cnt,#log div{white-space:pre}
+  #log span{width:57%;flex:none}
+
+  #bar{position:fixed;top:calc(8px + env(safe-area-inset-top));right:calc(8px + env(safe-area-inset-right));display:none;gap:8px}
+  button{font:600 14px system-ui,sans-serif;color:#fff;background:#0009;border:1px solid #fff5;border-radius:10px;min-height:44px;padding:0 14px;touch-action:manipulation;cursor:pointer}
+  button:focus-visible{outline:2px solid #fff;outline-offset:2px}
+  button:disabled{opacity:.6}
+
+  #intro{position:fixed;inset:0;display:flex;background:#0b0b0e;padding:24px;overflow:auto;touch-action:auto}
+  #intro>div{margin:auto;max-width:440px;width:100%}
+  h1{font-size:34px;line-height:1.05;margin:0 0 18px}
+  ol{margin:0 0 22px;padding-left:1.3em;line-height:1.5;font-size:16px;color:#d6d6dc}
+  li{margin-bottom:8px} li b{color:#fff}
+  #go{width:100%;min-height:52px;font-size:17px;background:#fff;color:#0b0b0e;border:0}
+  #msg{min-height:3em;margin:14px 0 0;color:#b9b9c4;font-size:15px;line-height:1.45}
+</style>
+</head>
+<body>
+<video id="video" playsinline muted></video>
+<canvas id="cv"></canvas>
+
+<div id="hud">
+  <div class="top"><span>live tracking</span><span id="fps"></span></div>
+  <div id="cnt"></div>
+  <div id="log"></div>
+</div>
+
+<div id="bar">
+  <button id="undo">Desfazer</button>
+  <button id="clear">Limpar</button>
+  <button id="flip">Virar câmera</button>
+</div>
+
+<div id="intro"><div>
+  <h1>Cordas no Ar</h1>
+  <ol>
+    <li><b>Crie:</b> junte polegar e indicador nas duas mãos. Uma corda nasce entre elas.</li>
+    <li><b>Afine:</b> afaste ou aproxime as mãos. Corda curta é aguda, corda longa é grave.</li>
+    <li><b>Solte</b> os dedos e a corda fica presa no ar.</li>
+    <li><b>Toque:</b> passe o dedo rápido por ela.</li>
+    <li><b>Reafine:</b> faça a pinça na ponta de uma corda e puxe.</li>
+  </ol>
+  <button id="go">Ligar a câmera</button>
+  <p id="msg">Use o celular deitado e apoiado, com boa luz. A imagem é processada no aparelho e não é enviada.</p>
+</div></div>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const cv = $('cv'), g = cv.getContext('2d'), video = $('video');
+
+/* Todas as distâncias usam "unidades": a largura da tela vale 1140, como o painel do vídeo. */
+const REF = 1140;
+const PINCH_ON = .25, PINCH_OFF = .33;   // distância polegar–indicador / tamanho da mão
+const GRAB = 75;                         // raio para pegar a ponta de uma corda
+const MIN_FLICK = 600;                   // velocidade mínima do dedo (unid/s)
+const MIN_LEN = 60, MAX_STRINGS = 10;
+
+/* ---------- Notas: escala C D Eb G Ab, de G6 (curta) a C3 (longa) ---------- */
+const NOTES = [];
+for (let oct = 6; oct >= 3; oct--)
+  for (const [n, s, c] of [['A♭',8,'#b9a2ff'],['G',7,'#ffe27a'],['E♭',3,'#74dcff'],['D',2,'#8dffc0'],['C',0,'#ff9df0']])
+    NOTES.push({name:n+oct, midi:12*(oct+1)+s, color:c});
+NOTES.shift();                           // começa em G6
+const C5 = NOTES.findIndex(n => n.name === 'C5');
+const freq = m => 440 * 2 ** ((m - 69) / 12);
+const noteFor = len => NOTES[Math.max(0, Math.min(NOTES.length - 1, C5 + 1 + Math.floor((len - 358.6) / 32.6)))];
+
+/* ---------- Som: corda dedilhada por síntese aditiva ---------- */
+let ac, out; const bufs = new Map();
+function initAudio(){
+  if (ac) { ac.resume(); return; }
+  try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch {}
+  ac = new (window.AudioContext || window.webkitAudioContext)({latencyHint:'interactive'});
+  ac.resume();
+  out = ac.createGain(); out.gain.value = .5;
+  const comp = ac.createDynamicsCompressor(); comp.threshold.value = -14;
+  out.connect(comp).connect(ac.destination);
+  // reverberação curta
+  const n = ac.sampleRate * 1.6 | 0, ir = ac.createBuffer(2, n, ac.sampleRate);
+  for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); let lp = 0;
+    for (let i = 0; i < n; i++) { lp += .35 * ((Math.random()*2-1) - lp); d[i] = lp * (1 - i/n) ** 3; } }
+  const rev = ac.createConvolver(), wet = ac.createGain(); rev.buffer = ir; wet.gain.value = .3;
+  out.connect(rev).connect(wet).connect(comp);
+  for (const x of NOTES) tone(x);
+}
+function tone(note){
+  let b = bufs.get(note.midi); if (b) return b;
+  const sr = ac.sampleRate, f = freq(note.midi), n = sr * 2.6 | 0;
+  b = ac.createBuffer(1, n, sr); const d = b.getChannelData(0);
+  const amps = [1,.24,.18,.08,.06,.07,.09,.03], tau = .55 * (330 / f) ** .15;
+  amps.forEach((a, k) => {
+    const h = k + 1; if (f * h > sr * .45) return;
+    const w = 2 * Math.PI * f * h / sr, dec = Math.exp(-1 / (sr * tau / (1 + .22 * k))); let e = a;
+    for (let i = 0; i < n; i++) { d[i] += e * Math.sin(w * i); e *= dec; }
+  });
+  const at = sr * .003 | 0, fade = sr * .1 | 0;
+  for (let i = 0; i < n; i++) d[i] *= .55 * Math.min(1, i / at, (n - i) / fade);
+  // estalo do dedo
+  for (let i = 0; i < sr * .012; i++) d[i] += (Math.random()*2-1) * .06 * Math.exp(-i / (sr * .003));
+  bufs.set(note.midi, b); return b;
+}
+function sound(s, vel){
+  if (!ac) return;
+  const t = ac.currentTime;
+  if (s.voice) { s.voice.v.gain.setTargetAtTime(0, t, .015); s.voice.src.stop(t + .12); }
+  const src = ac.createBufferSource(), v = ac.createGain();
+  src.buffer = tone(s.note); v.gain.value = .35 + .65 * vel;
+  src.connect(v); let end = v;
+  if (ac.createStereoPanner) { const p = ac.createStereoPanner(); p.pan.value = Math.max(-.6, Math.min(.6, (s.a.x + s.b.x) / REF - 1)); v.connect(p); end = p; }
+  end.connect(out); src.start();
+  const voice = s.voice = {src, v, midi:s.note.midi};
+  src.onended = () => { if (s.voice === voice) s.voice = null; };
+}
+
+/* ---------- Painel ---------- */
+const lines = [];
+function log(l, r, color){
+  lines.push([l, r, color]); if (lines.length > 10) lines.shift();
+  $('log').replaceChildren(...lines.map(([a, b, c], i) => {
+    const d = document.createElement('div'), s = document.createElement('span');
+    d.style.opacity = Math.min(1, .4 + (i + 10 - lines.length) * .08);
+    s.style.color = c; s.textContent = '> ' + a; d.append(s, '→ ' + b); return d;
+  }));
+}
+const GREY = '#a2a2aa', CYAN = '#8edbe6', GREEN = '#9be88f', RED = '#c99a9a';
+
+/* ---------- Cordas ---------- */
+let strings = [], sparks = [], hands = [];
+const dist = (p, q) => Math.hypot(p.x - q.x, p.y - q.y);
+const len = s => dist(s.a, s.b);
+
+function retune(s){
+  const n = noteFor(len(s));
+  if (n === s.note) return;
+  s.note = n; s.label = performance.now();
+  if (s.voice) s.voice.src.playbackRate.setTargetAtTime(2 ** ((n.midi - s.voice.midi) / 12), ac.currentTime, .025);
+}
+function grab(h){
+  let best = null, bd = GRAB;
+  for (const s of strings) for (const e of ['a','b']) {
+    if (hands.some(o => o.hold && o.hold.s === s && o.hold.e === e)) continue;
+    const d = dist(s[e], h.p); if (d < bd) { bd = d; best = {s, e}; }
+  }
+  if (best) { h.hold = best; return; }
+  const o = hands.find(o => o !== h && o.pinch && !o.wait && !o.hold);
+  if (!o || strings.length >= MAX_STRINGS) return;
+  const s = {a:{...o.p}, b:{...h.p}, note:null, label:0, amp:0, t0:0, at:.5, hit:0, voice:null};
+  strings.push(s); retune(s);
+  o.hold = {s, e:'a'}; h.hold = {s, e:'b'};
+  log('both hands pinch', 'pull a string', CYAN);
+}
+function release(h, now){
+  const k = h.hold; h.hold = null; h.pinch = h.wait = false; if (k) h.mute = now + 280;
+  if (!k || !strings.includes(k.s)) return;
+  const L = len(k.s), held = hands.some(o => o.hold && o.hold.s === k.s);
+  if (L < MIN_LEN && !held) { strings.splice(strings.indexOf(k.s), 1); log('too short, ' + L.toFixed(0) + ' px', 'drop it', RED); return; }
+  k.s.label = now;
+  log('let go, ' + L.toFixed(0) + ' px', 'string ' + (strings.indexOf(k.s) + 1) + ' is ' + k.s.note.name, CYAN);
+}
+function pluck(s, at, speed, dir, now){
+  s.hit = now; s.t0 = now; s.at = Math.max(.08, Math.min(.92, at));
+  const vel = Math.min(1, Math.max(0, (speed - MIN_FLICK) / 2800));
+  s.amp = (14 + 26 * vel) * Math.min(1, len(s) / 300) * dir;
+  sound(s, vel);
+  log('flick ' + speed.toFixed(0) + ' px/s', 'play ' + s.note.name, s.note.color);
+  const x = s.a.x + (s.b.x - s.a.x) * at, y = s.a.y + (s.b.y - s.a.y) * at;
+  for (let i = 0; i < 26 + 26 * vel; i++) {
+    const a = Math.random() * 6.283, v = 30 + Math.random() * 230;
+    sparks.push({x:x + (Math.random()-.5)*50, y:y + (Math.random()-.5)*16, vx:Math.cos(a)*v, vy:Math.sin(a)*v - 40,
+      t:now, life:350 + Math.random()*650, c:Math.random() < .7 ? '#fff' : s.note.color});
+  }
+  if (sparks.length > 500) sparks.splice(0, sparks.length - 500);
+}
+/* cruzamento do trajeto p→q com a corda; devolve a posição 0..1 na corda */
+function cross(p, q, s){
+  const rx = q.x-p.x, ry = q.y-p.y, sx = s.b.x-s.a.x, sy = s.b.y-s.a.y, d = rx*sy - ry*sx;
+  if (Math.abs(d) < 1e-6) return null;
+  const t = ((s.a.x-p.x)*sy - (s.a.y-p.y)*sx) / d, u = ((s.a.x-p.x)*ry - (s.a.y-p.y)*rx) / d;
+  return t >= 0 && t < 1 && u >= 0 && u <= 1 ? {u, dir:d > 0 ? -1 : 1} : null;
+}
+
+/* ---------- Mãos ---------- */
+let lastTip = 0, tipTurn = 0;
+function onHands(list, now){
+  // associa cada mão detectada à mais próxima do quadro anterior
+  const free = [...hands], pairs = [];
+  for (const pts of list) for (const h of free) pairs.push([dist(pts[9], h.pts[9]), pts, h]);
+  pairs.sort((a, b) => a[0] - b[0]);
+  const got = new Map(), used = new Set();
+  for (const [d, pts, h] of pairs) if (d < 420 && !got.has(pts) && !used.has(h)) { got.set(pts, h); used.add(h); }
+
+  for (const h of free) if (!used.has(h)) {
+    h.seen = false;
+    if (now - h.t > 250) { hands.splice(hands.indexOf(h), 1); log('hand left the picture', 'let it go', RED); if (h.hold) release(h, now); }
+  }
+  for (const pts of list) {
+    let h = got.get(pts);
+    if (!h) { if (hands.length >= 2) continue; h = {pts, prev:null, pinch:false, hold:null, wait:false, struck:-1e9, mute:now + 120, t:now, p:null}; hands.push(h); log('new hand, 21 points', 'follow it', GREEN); }
+    const dt = (now - h.t) / 1000;
+    h.prev = h.pts; h.pts = pts; h.t = now; h.seen = true;
+    const size = Math.max(dist(pts[0], pts[9]), dist(pts[5], pts[17]) * 1.4, 1);
+    h.gap = dist(pts[4], pts[8]) / size;
+    const m = {x:(pts[4].x + pts[8].x) / 2, y:(pts[4].y + pts[8].y) / 2};
+
+    // toca primeiro: o peteleco costuma terminar com o indicador perto do polegar
+    if (!h.hold && now > h.mute && dt > 0 && dt < .2) {
+      for (const s of strings) {
+        if (now - s.hit < 110) continue;
+        for (const i of [8, 12, 16, 20]) {
+          const p = h.prev[i], q = pts[i], sp = dist(p, q) / dt;
+          if (sp < MIN_FLICK) continue;
+          const c = cross(p, q, s);
+          if (c) { pluck(s, c.u, sp, c.dir, now); h.struck = now; break; }
+        }
+      }
+    }
+
+    if (!h.pinch && h.gap < PINCH_ON) {
+      h.pinch = true; h.p = m; log('fingers touch, gap ' + h.gap.toFixed(2), 'pinch', CYAN); h.wait = true;
+    } else if (h.pinch && h.gap > PINCH_OFF) release(h, now);
+    else if (h.pinch && h.gap < PINCH_ON + .03) {          // segue a pinça, suavizando tremor
+      const k = Math.min(1, .35 + dist(m, h.p) / 60);
+      h.p = {x:h.p.x + (m.x-h.p.x)*k, y:h.p.y + (m.y-h.p.y)*k};
+    }
+    // só pega corda se a pinça não for o fim de um peteleco
+    if (h.wait && now - h.struck > 400) { h.wait = false; grab(h); }
+    if (h.hold) { h.hold.s[h.hold.e] = {...h.p}; retune(h.hold.s); h.hold.s.label = now; }
+
+  }
+  if (now - lastTip > 650 && hands.length) {
+    const h = hands[tipTurn++ % hands.length], t = h.pts[8]; lastTip = now;
+    if (h.seen && h.gap !== undefined) log('index tip ' + (t.x / REF).toFixed(3) + ', ' + (t.y / (REF * H / W)).toFixed(3), 'gap ' + h.gap.toFixed(2), GREY);
+  }
+}
+
+/* ---------- Desenho ---------- */
+let W = 1, H = 1, U = 1;                 // U = pixels por unidade
+function resize(){
+  const r = Math.min(2, devicePixelRatio || 1);
+  W = cv.width = Math.round(innerWidth * r); H = cv.height = Math.round(innerHeight * r); U = W / REF;
+}
+addEventListener('resize', resize); resize();
+function cover(){
+  const vw = video.videoWidth || 1, vh = video.videoHeight || 1, k = Math.max(W / vw, H / vh);
+  return {w:vw * k, h:vh * k, x:(W - vw * k) / 2, y:(H - vh * k) / 2};
+}
+const BONES = [[0,1,2,3,4],[0,5,6,7,8],[5,9,13,17],[9,10,11,12],[13,14,15,16],[0,17,18,19,20]];
+
+function wave(s, u, age, ph){
+  const a = s.amp * Math.exp(-age / 520), w = age / 1000 * 2 * Math.PI * 7 + ph;
+  let y = 0;
+  for (let m = 1; m <= 4; m++) y += Math.sin(m*Math.PI*s.at) / m * Math.sin(m*Math.PI*u) * Math.cos(m*w);
+  return a * y;
+}
+function trace(s, age, ph, gain){
+  const dx = s.b.x-s.a.x, dy = s.b.y-s.a.y, L = Math.hypot(dx, dy) || 1, nx = -dy/L, ny = dx/L;
+  g.beginPath(); g.moveTo(s.a.x, s.a.y);
+  if (Math.abs(s.amp) * Math.exp(-age / 520) > .3)
+    for (let i = 1; i < 40; i++) { const u = i/40, o = wave(s, u, age, ph) * gain; g.lineTo(s.a.x + dx*u + nx*o, s.a.y + dy*u + ny*o); }
+  g.lineTo(s.b.x, s.b.y);
+}
+function drawString(s, now){
+  const age = now - s.t0, e = s.amp ? Math.exp(-age / 420) : 0, c = s.note.color;
+  g.lineCap = g.lineJoin = 'round';
+  g.globalCompositeOperation = 'lighter';
+  g.strokeStyle = c;
+  for (const [w, a] of [[24,.035],[17,.05],[12,.07],[8,.12],[4.5,.28]]) { trace(s, age, 0, 1); g.lineWidth = w * (1 + .45*e); g.globalAlpha = Math.min(1, a * (1 + 1.3*e)); g.stroke(); }
+  if (e > .04) for (let i = 1; i <= 5; i++) {               // fios finos em volta
+    trace(s, age, i * 1.15, 1.1 + i * .22); g.lineWidth = .8; g.globalAlpha = .55 * e; g.strokeStyle = i % 2 ? '#fff' : c; g.stroke();
+  }
+  g.globalCompositeOperation = 'source-over';
+  g.strokeStyle = '#fff'; g.globalAlpha = .95; g.lineWidth = 1.8 + 1.1 * e; trace(s, age, 0, 1); g.stroke();
+  // travas nas pontas
+  const L = len(s) || 1, nx = -(s.b.y-s.a.y)/L*7, ny = (s.b.x-s.a.x)/L*7;
+  g.lineWidth = 1.8; g.globalAlpha = 1; g.beginPath();
+  for (const p of [s.a, s.b]) { g.moveTo(p.x-nx, p.y-ny); g.lineTo(p.x+nx, p.y+ny); } g.stroke();
+  // nome da nota
+  const la = Math.min(1, Math.max(0, 1 - (now - s.label - 700) / 400));
+  if (la) { g.globalAlpha = la; g.fillStyle = '#fff'; g.shadowColor = '#000a'; g.shadowBlur = 5 * U;
+    g.font = '700 17px ui-monospace,Menlo,Consolas,"DejaVu Sans Mono",monospace'; g.textAlign = 'center';
+    g.fillText(s.note.name, (s.a.x+s.b.x)/2, (s.a.y+s.b.y)/2 - 16); g.shadowBlur = 0; }
+  g.globalAlpha = 1;
+}
+function draw(now){
+  g.setTransform(1,0,0,1,0,0);
+  const c = cover();
+  if (mirror) g.setTransform(-1,0,0,1,W,0);
+  g.drawImage(video, c.x, c.y, c.w, c.h);
+  g.setTransform(U,0,0,U,0,0);
+  g.lineCap = 'round';
+  for (const h of hands) if (h.seen) {
+    g.strokeStyle = '#ff1d12'; g.lineWidth = 2.6; g.beginPath();
+    for (const b of BONES) b.forEach((i, k) => g[k ? 'lineTo' : 'moveTo'](h.pts[i].x, h.pts[i].y));
+    g.stroke();
+    g.fillStyle = '#7dff2e'; g.beginPath();
+    for (const p of h.pts) { g.moveTo(p.x + 5.4, p.y); g.arc(p.x, p.y, 5.4, 0, 6.284); }
+    g.fill();
+  }
+  for (const s of strings) drawString(s, now);
+  g.lineWidth = 1.7;
+  sparks = sparks.filter(p => now - p.t < p.life);
+  for (const p of sparks) {
+    const t = (now - p.t) / 1000, k = (1 - Math.exp(-3*t)) / 3, x = p.x + p.vx*k, y = p.y + p.vy*k + 60*t*t;
+    g.globalAlpha = 1 - (now - p.t) / p.life; g.strokeStyle = p.c;
+    g.beginPath(); g.moveTo(x, y); g.lineTo(x + p.vx*.018, y + p.vy*.018 + 1); g.stroke();
+  }
+  g.globalAlpha = 1;
+}
+
+/* ---------- Câmera + MediaPipe Hands ---------- */
+let lm, stream, facing = 'user', mirror = true, running = false, lastVT = -1, ms = 0, fps = 0, frames = 0, fpsT = 0;
+async function loadModel(){
+  if (lm) return;
+  const V = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+  const {FilesetResolver, HandLandmarker} = await import(V + '/vision_bundle.mjs');
+  const fs = await FilesetResolver.forVisionTasks(V + '/wasm');
+  const make = delegate => HandLandmarker.createFromOptions(fs, {
+    baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', delegate},
+    runningMode:'VIDEO', numHands:2, minHandDetectionConfidence:.5, minHandPresenceConfidence:.5, minTrackingConfidence:.5});
+  try { lm = await make('GPU'); } catch { lm = await make('CPU'); }
+}
+async function openCamera(){
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({audio:false,
+    video:{facingMode:facing, width:{ideal:1280}, height:{ideal:720}, frameRate:{ideal:60}}});
+  const real = stream.getVideoTracks()[0].getSettings().facingMode;
+  mirror = (real || facing) !== 'environment';
+  video.srcObject = stream; await video.play(); lastVT = -1;
+}
+function loop(now){
+  if (!running) return;
+  requestAnimationFrame(loop);
+  if (video.readyState < 2) return;
+  if (video.currentTime !== lastVT) {
+    lastVT = video.currentTime; frames++;
+    const t = performance.now(), res = lm.detectForVideo(video, t);
+    ms += (performance.now() - t - ms) * .1;
+    const c = cover();
+    onHands(res.landmarks.map(pts => pts.map(p => { const x = c.x + p.x * c.w; return {x:(mirror ? W - x : x) / U, y:(c.y + p.y * c.h) / U}; })), t);
+  }
+  const n = performance.now();
+  if (n - fpsT > 500) { fps = frames * 1000 / (n - fpsT); frames = 0; fpsT = n; $('fps').textContent = fps.toFixed(0) + ' fps  ' + ms.toFixed(0) + ' ms'; }
+  const k = hands.filter(h => h.seen).length;
+  $('cnt').textContent = `hands ${k}   points ${k * 21}   face –   strings ${strings.length}`;
+  draw(n);
+}
+let lock;
+async function wake(){ try { lock = await navigator.wakeLock.request('screen'); } catch {} }
+document.addEventListener('visibilitychange', () => { if (!document.hidden && running) { wake(); ac && ac.resume(); video.play().catch(() => {}); } });
+
+const WHY = {NotAllowedError:'A câmera foi bloqueada. Libere a permissão nas configurações do site e toque de novo.',
+  NotFoundError:'Nenhuma câmera encontrada neste aparelho.', NotReadableError:'A câmera está em uso por outro app. Feche-o e toque de novo.'};
+$('go').onclick = async () => {
+  initAudio(); $('go').disabled = true;
+  try {
+    if (!navigator.mediaDevices) throw {aviso:'Abra esta página por um endereço https para a câmera funcionar.'};
+    $('msg').textContent = 'Abrindo a câmera…'; await openCamera();
+    $('msg').textContent = 'Carregando o rastreio das mãos… na primeira vez demora mais.'; await loadModel();
+    $('intro').style.display = 'none'; $('hud').style.display = 'block'; $('bar').style.display = 'flex';
+    running = true; fpsT = performance.now(); wake(); requestAnimationFrame(loop);
+  } catch (e) { console.warn(e); $('msg').textContent = WHY[e.name] || e.aviso || 'Não foi possível iniciar. Confira a internet e toque de novo.'; }
+  $('go').disabled = false;
+};
+const drop = s => { for (const h of hands) if (h.hold && h.hold.s === s) h.hold = null; };
+$('undo').onclick = () => { const s = strings.pop(); if (s) drop(s); };
+$('clear').onclick = () => { strings.forEach(drop); strings = []; };
+$('flip').onclick = async () => {
+  const old = facing; facing = facing === 'user' ? 'environment' : 'user'; $('flip').disabled = true;
+  try { await openCamera(); } catch { facing = old; try { await openCamera(); } catch {} }
+  hands = []; $('flip').disabled = false;
+};
+</script>
+</body>
+</html>
